@@ -47,6 +47,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
@@ -54,6 +55,31 @@ from vllm.v1.attention.backends.mla.index_group import (
 )
 
 from .glm52_low_latency_gemm import enable_glm52_low_latency_gemm
+
+
+def _select_dsv32_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV32Attention]:
+    """Pick the sparse-MLA attention class for the configured accelerator.
+
+    On SM8x (Ampere/Ada) the FlashMLA path is unavailable, so the ROCm Triton
+    route is bound by class attribute instead of the global selector. Any
+    explicit attention backend on SM8x is rejected rather than silently
+    resolved to a backend that cannot run here.
+    """
+    backend = vllm_config.attention_config.backend
+    device_capability = current_platform.get_device_capability()
+    if device_capability is not None and device_capability.major == 8:
+        if backend is not None:
+            raise ValueError(
+                f"{backend.name} is not supported for DeepSeek V3.2-family "
+                "models on SM8x; use the default sparse-MLA route (no "
+                "--attention-backend)."
+            )
+        from vllm.models.deepseek_v32.ampere.sparse_mla import (
+            DeepseekV32AmpereMLAAttention,
+        )
+
+        return DeepseekV32AmpereMLAAttention
+    return DeepseekV32Attention
 
 
 class DeepseekV32DecoderLayer(torch.nn.Module):
@@ -79,7 +105,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         self.use_mha = False
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
-        self.self_attn = DeepseekV32Attention(
+        self.self_attn = _select_dsv32_attn_cls(vllm_config)(
             vllm_config=vllm_config,
             config=config,
             prefix=f"{prefix}.self_attn",

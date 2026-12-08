@@ -193,6 +193,11 @@ class DeepseekV32Attention(MLAAttention):
                 prefix=f"{prefix}.indexer",
             )
 
+        if attn_backend is None:
+            # Accelerator-specific routes (e.g. the SM8x backend) are bound by
+            # a `backend_cls` class attribute instead of the global selector.
+            attn_backend = getattr(type(self), "backend_cls", None)
+
         super().__init__(
             num_heads=num_local_heads,
             scale=scaling,

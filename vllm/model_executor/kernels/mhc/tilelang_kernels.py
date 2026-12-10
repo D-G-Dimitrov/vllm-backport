@@ -82,8 +82,16 @@ _FUSED_POST_PRE_SINGLE_PASS_MAX_TOKENS = 4
 _FUSED_POST_PRE_SINGLE_PASS = (2, 16, 256)
 # SM8x (no DeepGEMM): swept on A100 at the decode shapes; (6, 16, 128) beats
 # (2, 8, 256) by 13.5% at 6 tokens. Above 16 tokens the separate post kernel
-# followed by the cuBLAS pre-norm GEMM wins there.
-_FUSED_POST_PRE_SM8X_MAX_TOKENS = 16
+# followed by the cuBLAS pre-norm GEMM wins there. That A100 win is context
+# only: it was never validated on the other sub-SM90 parts.
+# Disabled (0) on ALL sub-SM90 CUDA parts pending per-part sweeps: the
+# trigger was SM87 (Jetson Orin, 16 SMs), where the fused kernel triggers
+# cudaErrorIllegalAddress or cudaErrorLaunchTimeout during warmup prefill
+# (2026-12-09 boots 7-8), and the tuning sweep was A100-only (SM80, 108 SMs)
+# with different codegen per part.  The separate post + cuBLAS pre-norm GEMM
+# path is proven stable on SM87 (boots 6, 10-11).  Re-enable only after each
+# part's sweep validates the fused config on it.
+_FUSED_POST_PRE_SM8X_MAX_TOKENS = 0
 _FUSED_POST_PRE_SM8X = (6, 16, 128)
 
 

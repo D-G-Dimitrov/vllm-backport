@@ -376,6 +376,10 @@ if TYPE_CHECKING:
     VLLM_ELASTIC_EP_SCALE_UP_LAUNCH: bool = False
     VLLM_ELASTIC_EP_DRAIN_REQUESTS: bool = False
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
+    # Serve sparse-MLA KV as half-size nvfp4_ds_mla records on backends that
+    # declare serves_nvfp4_ds_mla, while the engine-wide dtype stays
+    # fp8_ds_mla (draft/SWA/indexer layers keep the 656-byte format).
+    VLLM_PREFER_NVFP4_DS_MLA_KV: bool = False
     VLLM_HIER_ALL_REDUCE: str = ""
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
@@ -2672,6 +2676,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # initialized state (see gpu_worker.py), crashing hybrid GDN models.
     "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS": lambda: bool(
         int(os.getenv("VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "0"))
+    ),
+    # Serve sparse-MLA KV cache as half-size 352-byte nvfp4_ds_mla records on
+    # backends that declare serves_nvfp4_ds_mla (e.g. the SM8x DeepSeek V3.2
+    # route), instead of 656-byte fp8_ds_mla. The engine-wide cache dtype is
+    # unchanged, so draft/SWA/indexer layers keep fp8_ds_mla. Opt-in; validated
+    # on 4x Jetson Orin (SM87) with ERNIE 5.5 Flash: +53% KV cache tokens at a
+    # fixed 8 GB pin, no NIAH recall drop at ~122-128K-token contexts.
+    "VLLM_PREFER_NVFP4_DS_MLA_KV": lambda: bool(
+        int(os.getenv("VLLM_PREFER_NVFP4_DS_MLA_KV", "0"))
     ),
     # Island partition for the hierarchical allreduce, e.g. "0,1,2,3;4,5,6,7"
     # for a 2x4 PCIe box. Empty disables it.

@@ -17,6 +17,10 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    _e2m1_inline,
+    _e4m3_inline,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
@@ -31,6 +35,9 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.fp8_sm80 import (
     _decode_fp8_lut,
+    _e4m3fn_to_f32_alu,
+    _encode_e4m3fn_u8,
+    _f32_to_e2m1_u8,
     get_e4m3fn_bf16_lut,
 )
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
@@ -3249,6 +3256,11 @@ def _sparse_attn_decode_ragged_kernel(
     # Main cache is [rows, 656] fp8_ds_mla records (512 e4m3 latents, four
     # fp32 scales, 64 BF16 RoPE), row pitch `main_cache_stride0`; latent out.
     ROW_RECORDS: tl.constexpr = False,
+    # Main cache is [rows, 352] nvfp4_ds_mla records (512 packed e2m1 latents,
+    # 64 e4m3 RoPE, 32 e4m3 per-tile scales); implies ROW_RECORDS. Decodes
+    # with the portable inline e2m1/e4m3 helpers (no typed FP8 pointer loads,
+    # so SM87-safe) instead of the fp8 table.
+    NVFP4_RECORDS: tl.constexpr = False,
 ):
     query_idx = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -3305,46 +3317,91 @@ def _sparse_attn_decode_ragged_kernel(
             token_data_ptr = cache_block_ptr + pos_in_block * 576
             token_scale_ptr = cache_block_ptr + main_block_size * 576 + pos_in_block * 8
 
-        x_uint8 = tl.load(
-            token_data_ptr[:, None] + nope_offsets[None, :],
-            mask=valid[:, None] & nope_mask[None, :],
-            other=0,
-        )
-        k_vals = _decode_fp8_lut(x_uint8, IS_FNUZ_MAIN, fp8_lut_ptr)
-        if ROW_RECORDS:
-            scale_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.float32))
-            scales = tl.load(
-                scale_ptr[:, None] + tl.arange(0, NOPE_DIM // 128)[None, :],
+        if NVFP4_RECORDS:
+            # 352-byte nvfp4_ds_mla record (see the fused MLA writer's
+            # MLA_CACHE_NVFP4 branch): [0,256) packs 512 e2m1 latents (low
+            # nibble = even element), [256,320) is 64 unscaled e4m3 RoPE
+            # bytes, [320,352) is 32 e4m3 NoPE scales — one per 16-element
+            # tile, stored byte-permuted at byte(s) = 8*(s&3) + (s>>2).
+            packed = tl.load(
+                token_data_ptr[:, None] + tl.arange(0, 256)[None, :],
+                mask=valid[:, None],
+                other=0,
+            ).to(tl.int32)
+            k_vals = tl.reshape(
+                tl.join(
+                    _e2m1_inline(packed & 0x0F),
+                    _e2m1_inline((packed >> 4) & 0x0F),
+                ),
+                (BLOCK_K, 512),
+            )
+            sf_idx = tl.arange(0, 32)
+            sf = _e4m3_inline(
+                tl.load(
+                    token_data_ptr[:, None]
+                    + 320
+                    + (8 * (sf_idx & 3) + (sf_idx >> 2))[None, :],
+                    mask=valid[:, None],
+                    other=0,
+                )
+            )
+            sf = tl.reshape(
+                tl.broadcast_to(sf[:, :, None], (BLOCK_K, 32, 16)),
+                (BLOCK_K, 512),
+            )
+            k_nope = (k_vals * sf).to(tl.bfloat16)
+            k_nope = tl.where(valid[:, None], k_nope, zero_nope)
+            k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
+            k_rope = _e4m3_inline(
+                tl.load(
+                    token_data_ptr[:, None] + 256 + rope_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0,
+                )
+            ).to(tl.bfloat16)
+            k_rope = tl.where(valid[:, None], k_rope, zero_rope)
+            k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
+        else:
+            x_uint8 = tl.load(
+                token_data_ptr[:, None] + nope_offsets[None, :],
+                mask=valid[:, None] & nope_mask[None, :],
+                other=0,
+            )
+            k_vals = _decode_fp8_lut(x_uint8, IS_FNUZ_MAIN, fp8_lut_ptr)
+            if ROW_RECORDS:
+                scale_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.float32))
+                scales = tl.load(
+                    scale_ptr[:, None] + tl.arange(0, NOPE_DIM // 128)[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+                scales = tl.broadcast_to(
+                    scales[:, :, None], (BLOCK_K, NOPE_DIM // 128, 128)
+                )
+                scales = tl.reshape(scales, (BLOCK_K, NOPE_DIM))
+            else:
+                encoded_scales = tl.load(
+                    token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
+                    mask=valid[:, None] & nope_mask[None, :],
+                    other=127,
+                )
+                scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
+            k_nope = k_vals.to(tl.bfloat16) * scales.to(tl.bfloat16)
+            k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
+            k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
+
+            if ROW_RECORDS:
+                rope_ptr = token_data_ptr + NOPE_DIM + 4 * (NOPE_DIM // 128)
+            else:
+                rope_ptr = token_data_ptr + NOPE_DIM
+            rope_ptr = rope_ptr.to(tl.pointer_type(tl.bfloat16))
+            k_rope = tl.load(
+                rope_ptr[:, None] + rope_offsets[None, :],
                 mask=valid[:, None],
                 other=0.0,
             )
-            scales = tl.broadcast_to(
-                scales[:, :, None], (BLOCK_K, NOPE_DIM // 128, 128)
-            )
-            scales = tl.reshape(scales, (BLOCK_K, NOPE_DIM))
-        else:
-            encoded_scales = tl.load(
-                token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
-                mask=valid[:, None] & nope_mask[None, :],
-                other=127,
-            )
-            scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
-        k_nope = k_vals.to(tl.bfloat16) * scales.to(tl.bfloat16)
-        k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
-        k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
-
-        if ROW_RECORDS:
-            rope_ptr = token_data_ptr + NOPE_DIM + 4 * (NOPE_DIM // 128)
-        else:
-            rope_ptr = token_data_ptr + NOPE_DIM
-        rope_ptr = rope_ptr.to(tl.pointer_type(tl.bfloat16))
-        k_rope = tl.load(
-            rope_ptr[:, None] + rope_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        k_rope = tl.where(valid[:, None], k_rope, zero_rope)
-        k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
+            k_rope = tl.where(valid[:, None], k_rope, zero_rope)
+            k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
 
         scores = tl.dot(q_nope, tl.trans(k_nope)) + tl.dot(q_rope, tl.trans(k_rope))
         scores *= scale
@@ -6088,6 +6145,220 @@ def rocm_sparse_attn_fp8_ds_mla(
         BLOCK_K=32 if wide else 16,
         ROW_RECORDS=True,
         num_warps=8 if wide else 4,
+    )
+
+
+def rocm_sparse_attn_nvfp4_ds_mla(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    indptr: torch.Tensor,
+    scale: float,
+    attn_sink: torch.Tensor | None,
+    output: torch.Tensor,
+) -> None:
+    """Single-pass sparse MLA over 352-byte nvfp4_ds_mla rows.
+
+    Same contract as :func:`rocm_sparse_attn_fp8_ds_mla`, except the KV rows
+    are the half-size nvfp4 records the fused MLA writer's MLA_CACHE_NVFP4
+    branch produces: `[0,256)` packed e2m1 latents, `[256,320)` unscaled e4m3
+    RoPE, `[320,352)` e4m3 per-16-element scales. Decoding uses the portable
+    inline e2m1/e4m3 helpers, so no typed FP8 pointer load is required (SM87).
+
+    Args:
+        q: `[tokens, heads, 576]` BF16 queries.
+        kv: `[rows, 352]` uint8 records.
+        indices: Ragged physical row per selected key.
+        indptr: `[tokens + 1]` row offsets into `indices`.
+        scale: Softmax scale.
+        attn_sink: `[heads]` fp32 sink logits, or None.
+        output: `[tokens, heads, 512]` BF16 latent output.
+
+    """
+    num_queries, num_heads, head_dim = q.shape
+    assert q.dtype == torch.bfloat16 and head_dim == 576 and q.stride(2) == 1
+    assert kv.dtype == torch.uint8 and kv.ndim == 2 and kv.shape[1] == 352, (
+        f"expected kv=[rows,352] uint8, got {kv.shape} {kv.dtype}"
+    )
+    assert output.shape == (num_queries, num_heads, 512) and output.stride(2) == 1
+    indices = _as_int32_contiguous_1d(indices)
+    indptr = _as_int32_contiguous_1d(indptr)
+    has_attn_sink = attn_sink is not None
+    if attn_sink is None:
+        attn_sink = torch.empty(1, device=q.device, dtype=torch.float32)
+    block_h = _decode_block_h(num_heads)
+    head_blocks = triton.cdiv(num_heads, block_h)
+    wide = _fp8_ds_mla_wide_tile() and num_queries * head_blocks <= _decode_cu_count()
+    _sparse_attn_decode_ragged_kernel[(num_queries, head_blocks)](
+        q,
+        kv,
+        indices,
+        indptr,
+        kv,
+        indices,
+        indptr,
+        attn_sink,
+        get_e4m3fn_bf16_lut(q.device),
+        output,
+        q.stride(0),
+        q.stride(1),
+        output.stride(0),
+        output.stride(1),
+        kv.stride(0),
+        0,
+        kv.shape[0],
+        0,
+        1,
+        1,
+        float(scale),
+        num_heads,
+        HAS_ATTN_SINK=has_attn_sink,
+        HAS_EXTRA=False,
+        NOPE_DIM=512,
+        NOPE_BLOCK=512,
+        ROPE_DIM=64,
+        IS_FNUZ_MAIN=False,
+        IS_FNUZ_EXTRA=False,
+        BLOCK_H=block_h,
+        BLOCK_K=32 if wide else 16,
+        ROW_RECORDS=True,
+        NVFP4_RECORDS=True,
+        num_warps=8 if wide else 4,
+    )
+
+
+@triton.jit
+def _store_nvfp4_ds_mla_kernel(
+    kv_c_ptr,  # [num_tokens, 512] bf16, post-RMSNorm latent
+    k_pe_ptr,  # [num_tokens, 64] bf16, post-RoPE
+    cache_ptr,  # uint8 paged [num_blocks, block_size, 352]
+    slot_ptr,  # [num_tokens] int64; negative entries are padding
+    kv_c_stride,
+    k_pe_stride,
+    block_stride,  # bytes per cache block
+    entry_stride,  # bytes per cache slot
+    block_size,
+    KV_DIM: tl.constexpr,
+    NUM_TILES: tl.constexpr,
+    TILE_DIM: tl.constexpr,
+    KPE_DIM: tl.constexpr,
+):
+    # int64: token * stride overflows int32 past 2**31 source elements.
+    token = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slot_ptr + token).to(tl.int64)
+    if slot < 0:
+        return
+    block_idx = slot // block_size
+    block_off = slot % block_size
+    byte_base = block_idx * block_stride + block_off * entry_stride
+
+    cols = tl.arange(0, KV_DIM)
+    x = tl.load(kv_c_ptr + token * kv_c_stride + cols).to(tl.float32)
+    x2 = tl.reshape(x, (NUM_TILES, TILE_DIM))
+    amax = tl.max(tl.abs(x2), axis=1, keep_dims=True)
+    # sf = e4m3(max(amax/6, 2^-9)); identical arithmetic to the fused
+    # MLA_CACHE_NVFP4 writer branch so both produce the same records.
+    sf = tl.maximum(amax * (1.0 / 6.0), 0.001953125)
+    sf8 = _encode_e4m3fn_u8(sf)
+    q = x2 * (1.0 / _e4m3fn_to_f32_alu(sf8))
+    qp = tl.reshape(q, (KV_DIM // 2, 2))
+    sel = tl.arange(0, 2)[None, :]
+    even = tl.sum(tl.where(sel == 0, qp, 0.0), axis=1)
+    odd = tl.sum(tl.where(sel == 1, qp, 0.0), axis=1)
+    # Software e2m1 RNE; bit-exact with cvt.rn.satfinite.e2m1x2.f32, so this
+    # writer stays portable below SM100 (SM87 Orin route).
+    packed = _f32_to_e2m1_u8(even) | (_f32_to_e2m1_u8(odd) << 4)
+    cache_elem_ty = cache_ptr.dtype.element_ty
+    tl.store(
+        cache_ptr + byte_base + tl.arange(0, KV_DIM // 2),
+        packed.to(cache_elem_ty, bitcast=True),
+    )
+
+    # RoPE: unscaled e4m3, in element order.
+    rope_cols = tl.arange(0, KPE_DIM)
+    rope = tl.load(k_pe_ptr + token * k_pe_stride + rope_cols).to(tl.float32)
+    tl.store(
+        cache_ptr + byte_base + KV_DIM // 2 + rope_cols,
+        _encode_e4m3fn_u8(rope).to(cache_elem_ty, bitcast=True),
+    )
+
+    # Scales, permuted: byte(s) = 8*(s&3) + (s>>2).
+    sf_tile = tl.arange(0, NUM_TILES)
+    sf_perm = 8 * (sf_tile % 4) + (sf_tile // 4)
+    tl.store(
+        cache_ptr + byte_base + (KV_DIM // 2 + KPE_DIM) + sf_perm,
+        tl.reshape(sf8, (NUM_TILES,)).to(cache_elem_ty, bitcast=True),
+    )
+
+
+def store_nvfp4_ds_mla(
+    kv_c_normed: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Pack post-norm MLA latents into 352-byte nvfp4_ds_mla cache records.
+
+    SM87-portable counterpart of the SM100-only CUDA
+    ``concat_and_cache_mla`` nvfp4 branch: [0,256) packs 512 e2m1 latents
+    (low nibble = even element), [256,320) holds 64 unscaled e4m3 RoPE bytes,
+    [320,352) the 32 e4m3 per-16-element latent scales at
+    ``byte(s) = 8*(s&3) + (s>>2)``. The records are byte-identical to the
+    fused MLA writer's MLA_CACHE_NVFP4 output and are read back by
+    :func:`rocm_sparse_attn_nvfp4_ds_mla`.
+
+    Args:
+        kv_c_normed: ``[num_tokens, 512]`` BF16 post-RMSNorm latent.
+        k_pe: ``[num_tokens, 64]`` BF16 post-RoPE positional key.
+        kv_cache: ``uint8`` paged ``[num_blocks, block_size, 352]`` cache;
+            the block stride may exceed ``block_size`` rows when other
+            layers' pages sit between blocks.
+        slot_mapping: ``[num_tokens]`` global slot indices; negative entries
+            (padding) are skipped.
+
+    """
+    if kv_c_normed.ndim != 2:
+        raise ValueError(
+            f"expected kv_c_normed=[tokens, latent], got {kv_c_normed.shape}"
+        )
+    if kv_cache.dtype != torch.uint8:
+        raise ValueError(f"expected a uint8 cache, got {kv_cache.dtype}")
+    kv_dim = kv_c_normed.shape[1]
+    k_pe = k_pe.squeeze(1) if k_pe.dim() == 3 else k_pe
+    # Mirror the CUDA op: slot_mapping.length is the token count, since
+    # kv_c can carry CUDA-graph padding rows beyond it.
+    num_tokens = slot_mapping.shape[0]
+    if num_tokens == 0:
+        return
+    if kv_cache.ndim != 3:
+        raise ValueError(
+            f"expected paged cache [num_blocks, block_size, 352], "
+            f"got {tuple(kv_cache.shape)}"
+        )
+    num_blocks, block_size, width = kv_cache.shape
+    record_bytes = kv_dim // 2 + k_pe.shape[1] + kv_dim // 16
+    if width != record_bytes or kv_cache.stride(2) != 1:
+        raise ValueError(
+            f"cache record width {width} does not match the nvfp4_ds_mla "
+            f"layout ({record_bytes} bytes)"
+        )
+    block_stride = kv_cache.stride(0) * kv_cache.element_size()
+    entry_stride = kv_cache.stride(1) * kv_cache.element_size()
+    _store_nvfp4_ds_mla_kernel[(num_tokens,)](
+        kv_c_normed,
+        k_pe,
+        kv_cache,
+        slot_mapping,
+        kv_c_normed.stride(0),
+        k_pe.stride(0),
+        block_stride,
+        entry_stride,
+        block_size,
+        KV_DIM=kv_dim,
+        NUM_TILES=kv_dim // 16,
+        TILE_DIM=16,
+        KPE_DIM=k_pe.shape[1],
+        num_warps=4,
     )
 
 

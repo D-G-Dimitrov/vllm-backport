@@ -9,8 +9,11 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.attention.ops.fp8_sm80 import (
+    _NATIVE_FP4_CAST,
     _NATIVE_FP8_CAST,
+    _e4m3fn_to_f32_alu,
     _encode_e4m3fn_u8,
+    _f32_to_e2m1_u8,
     native_fp8_cast_supported,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
@@ -334,38 +337,51 @@ def _fused_norm_rope_kernel(
                 amax = tl.max(tl.abs(kv_2d), axis=1, keep_dims=True)
                 # sf = e4m3(max(amax/6, 2^-9)), round-to-nearest like
                 # cvt_warp_fp16_to_fp4.
-                sf8 = tl.maximum(amax * (1.0 / 6.0), 0.001953125).to(tl.float8e4nv)
-                q = kv_2d * (1.0 / sf8.to(tl.float32))
+                sf = tl.maximum(amax * (1.0 / 6.0), 0.001953125)
+                sf8 = _encode_e4m3fn_u8(sf)
+                q = kv_2d * (1.0 / _e4m3fn_to_f32_alu(sf8))
                 qp = tl.reshape(q, (KV_DIM // 2, 2))
                 sel = tl.arange(0, 2)[None, :]
                 even = tl.sum(tl.where(sel == 0, qp, 0.0), axis=1)
                 odd = tl.sum(tl.where(sel == 1, qp, 0.0), axis=1)
-                # Same instruction the CUDA writer uses, so the two are bit-exact
-                # by construction: dest byte = {high: odd, low: even}.
-                packed = tl.inline_asm_elementwise(
-                    "{ .reg .b8 t; .reg .b32 w;"
-                    " cvt.rn.satfinite.e2m1x2.f32 t, $2, $1;"
-                    " mov.b32 w, {t, t, t, t}; and.b32 $0, w, 255; }",
-                    "=r,f,f",
-                    [even, odd],
-                    dtype=tl.int32,
-                    is_pure=True,
-                    pack=1,
-                ).to(tl.uint8)
+                cache_elem_ty = mla_cache_ptr.dtype.element_ty
+                if _NATIVE_FP4_CAST:
+                    # Same instruction the CUDA writer uses, so the two are
+                    # bit-exact by construction: dest byte = {high: odd, low: even}.
+                    packed = tl.inline_asm_elementwise(
+                        "{ .reg .b8 t; .reg .b32 w;"
+                        " cvt.rn.satfinite.e2m1x2.f32 t, $2, $1;"
+                        " mov.b32 w, {t, t, t, t}; and.b32 $0, w, 255; }",
+                        "=r,f,f",
+                        [even, odd],
+                        dtype=tl.int32,
+                        is_pure=True,
+                        pack=1,
+                    ).to(tl.uint8)
+                else:
+                    # Software e2m1 RNE, bit-exact with the instruction above;
+                    # keeps the writer portable below SM100 (SM87 Orin route).
+                    packed = _f32_to_e2m1_u8(even) | (_f32_to_e2m1_u8(odd) << 4)
                 tl.store(
                     mla_cache_ptr + byte_base + tl.arange(0, KV_DIM // 2),
-                    packed.to(tl.float8e4nv, bitcast=True),
+                    packed.to(cache_elem_ty, bitcast=True),
                 )
                 # RoPE: unscaled e4m3, interleaved like the fp8_ds_mla path
                 rope_base = mla_cache_ptr + byte_base + KV_DIM // 2
-                tl.store(rope_base + dim_off * 2, r1.to(tl.float8e4nv))
-                tl.store(rope_base + dim_off * 2 + 1, r2.to(tl.float8e4nv))
+                tl.store(
+                    rope_base + dim_off * 2,
+                    _encode_e4m3fn_u8(r1).to(cache_elem_ty, bitcast=True),
+                )
+                tl.store(
+                    rope_base + dim_off * 2 + 1,
+                    _encode_e4m3fn_u8(r2).to(cache_elem_ty, bitcast=True),
+                )
                 # scales, permuted: byte(s) = 8*(s&3) + (s>>2)
                 sf_tile = tl.arange(0, MLA_NUM_TILES)
                 sf_perm = 8 * (sf_tile % 4) + (sf_tile // 4)
                 tl.store(
                     mla_cache_ptr + byte_base + (KV_DIM // 2 + 64) + sf_perm,
-                    tl.reshape(sf8, (MLA_NUM_TILES,)),
+                    tl.reshape(sf8, (MLA_NUM_TILES,)).to(cache_elem_ty, bitcast=True),
                 )
                 return
 

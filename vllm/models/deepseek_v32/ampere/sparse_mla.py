@@ -12,7 +12,10 @@ single-pass Triton kernel reads with a table decode instead of native fp8.
 
 This is the routing basis for models whose sparse-MLA layers want learnable
 sinks (e.g. the ERNIE 5.5 DSA layers), and for running the family on
-Ampere/Ada (sm80/sm86/sm89) at all.
+Ampere/Ada (sm80/sm86/sm89) at all. With ``VLLM_PREFER_NVFP4_DS_MLA_KV=1``
+these layers serve the half-size 352-byte ``nvfp4_ds_mla`` records instead
+of the 656-byte fp8 ones (the engine-wide dtype stays ``fp8_ds_mla``),
+trading one mantissa level of latent precision for ~1.6x KV-cache tokens.
 """
 
 from dataclasses import dataclass
@@ -38,7 +41,9 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
 from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_fp8_ds_mla,
+    rocm_sparse_attn_nvfp4_ds_mla,
     rocm_sparse_attn_prefill,
+    store_nvfp4_ds_mla,
 )
 
 
@@ -87,18 +92,53 @@ class DeepseekV32AmpereMLASparseImpl(ROCMAiterMLASparseImpl):
             not in DeepseekV32AmpereMLASparseBackend.supported_kv_cache_dtypes
         ):
             raise ValueError(
-                "DeepSeek V3.2 sparse MLA on SM8x requires a BF16 or "
-                f"fp8_ds_mla KV cache, got kv_cache_dtype={kv_cache_dtype}"
+                "DeepSeek V3.2 sparse MLA on SM8x requires a BF16, "
+                "fp8_ds_mla, or nvfp4_ds_mla KV cache, got "
+                f"kv_cache_dtype={kv_cache_dtype}"
             )
-        # The ROCm impl ties fp8_ds_mla to AITER's reader (gfx950) and ShardQ.
-        base_dtype = "auto" if kv_cache_dtype == "fp8_ds_mla" else kv_cache_dtype
+        # The ROCm impl ties fp8_ds_mla/nvfp4_ds_mla to AITER's reader
+        # (gfx950) and ShardQ; this route reads the records with the
+        # SM8x Triton kernels instead.
+        base_dtype = (
+            "auto"
+            if kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla")
+            else kv_cache_dtype
+        )
         super().__init__(*args, kv_cache_dtype=base_dtype, **kwargs)
         self.kv_cache_dtype = kv_cache_dtype
         if self.dcp_world_size > 1 or self.pcp_world_size > 1:
             raise NotImplementedError(
-                "DeepSeek V3.2 sparse MLA on SM8x does not support context "
-                "parallelism"
+                "DeepSeek V3.2 sparse MLA on SM8x does not support context parallelism"
             )
+
+    def do_kv_cache_update(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+        skip_scale: bool = False,
+    ) -> None:
+        if kv_cache_dtype == "nvfp4_ds_mla":
+            # The inherited route ends in the CUDA concat_and_cache_mla op,
+            # whose nvfp4 branch requires SM100; pack the records with the
+            # portable Triton writer on SM8x instead. k_scale is unused:
+            # nvfp4 carries per-16-element scales inside each record.
+            if kv_cache.numel() == 0:
+                return
+            store_nvfp4_ds_mla(kv_c_normed, k_pe, kv_cache, slot_mapping.flatten())
+            return
+        return super().do_kv_cache_update(
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            slot_mapping,
+            kv_cache_dtype,
+            k_scale,
+            skip_scale,
+        )
 
     def forward_mqa(
         self,
@@ -150,6 +190,17 @@ class DeepseekV32AmpereMLASparseImpl(ROCMAiterMLASparseImpl):
                 output,
             )
             return output, None
+        if self.kv_cache_dtype == "nvfp4_ds_mla":
+            rocm_sparse_attn_nvfp4_ds_mla(
+                q,
+                kv,
+                attn_metadata.paged_kv_indices,
+                indptr,
+                self.scale,
+                self._attn_sink(q),
+                output,
+            )
+            return output, None
         rocm_sparse_attn_prefill(
             q=q,
             kv=kv.unsqueeze(1),
@@ -174,7 +225,12 @@ class DeepseekV32AmpereMLASparseBackend(ROCMAiterMLASparseBackend):
         "auto",
         "bfloat16",
         "fp8_ds_mla",
+        "nvfp4_ds_mla",
     ]
+    # With VLLM_PREFER_NVFP4_DS_MLA_KV=1, MLAAttention serves these layers'
+    # KV as 352-byte nvfp4_ds_mla records while the engine-wide dtype stays
+    # fp8_ds_mla (draft/SWA/indexer layers keep the 656-byte format).
+    serves_nvfp4_ds_mla: ClassVar[bool] = True
 
     @staticmethod
     def get_metadata_cls() -> type[DeepseekV32AmpereMLASparseMetadata]:  # type: ignore[override]

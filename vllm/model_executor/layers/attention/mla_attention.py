@@ -578,6 +578,22 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         # Initialize KV cache quantization attributes
+        # Opt-in per-layer nvfp4 serving: backends that declare
+        # serves_nvfp4_ds_mla halve the HCA record (656 -> 352 bytes) while
+        # the engine-wide dtype stays fp8_ds_mla, so draft/SWA/indexer
+        # layers keep the proven format. cache_config is left untouched.
+        if (
+            envs.VLLM_PREFER_NVFP4_DS_MLA_KV
+            and kv_cache_dtype == "fp8_ds_mla"
+            and sliding_window is None
+            and getattr(self.attn_backend, "serves_nvfp4_ds_mla", False)
+        ):
+            kv_cache_dtype = "nvfp4_ds_mla"
+            logger.info_once(
+                "Serving %s sparse MLA KV cache as nvfp4_ds_mla "
+                "(352-byte records, VLLM_PREFER_NVFP4_DS_MLA_KV=1).",
+                self.attn_backend.get_name(),
+            )
         self.kv_cache_dtype = kv_cache_dtype
         _init_kv_cache_quant(self, quant_config, prefix)
 

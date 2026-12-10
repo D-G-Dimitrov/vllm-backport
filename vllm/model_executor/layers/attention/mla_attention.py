@@ -397,6 +397,26 @@ def _canonicalize_sparse_mla_kv_cache_dtype(
     return kv_cache_dtype
 
 
+def _prefers_nvfp4_ds_mla(
+    attn_backend: type[AttentionBackend],
+    kv_cache_dtype: CacheDType | str,
+    sliding_window: int | None,
+    prefer_nvfp4: bool,
+) -> bool:
+    """Whether VLLM_PREFER_NVFP4_DS_MLA_KV flips this layer to nvfp4_ds_mla.
+
+    Opt-in per-layer serving: backends that declare ``serves_nvfp4_ds_mla``
+    halve the HCA record (656 -> 352 bytes) while the engine-wide dtype stays
+    fp8_ds_mla, so draft/SWA/indexer layers keep the proven format.
+    """
+    return (
+        prefer_nvfp4
+        and kv_cache_dtype == "fp8_ds_mla"
+        and sliding_window is None
+        and getattr(attn_backend, "serves_nvfp4_ds_mla", False)
+    )
+
+
 def _get_kv_b_proj_input_dtype(
     kv_b_proj: ColumnParallelLinear, use_fp8_prefill: bool
 ) -> torch.dtype | None:
@@ -578,15 +598,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         # Initialize KV cache quantization attributes
-        # Opt-in per-layer nvfp4 serving: backends that declare
-        # serves_nvfp4_ds_mla halve the HCA record (656 -> 352 bytes) while
-        # the engine-wide dtype stays fp8_ds_mla, so draft/SWA/indexer
-        # layers keep the proven format. cache_config is left untouched.
-        if (
-            envs.VLLM_PREFER_NVFP4_DS_MLA_KV
-            and kv_cache_dtype == "fp8_ds_mla"
-            and sliding_window is None
-            and getattr(self.attn_backend, "serves_nvfp4_ds_mla", False)
+        # cache_config is left untouched: only these layers serve nvfp4.
+        if _prefers_nvfp4_ds_mla(
+            self.attn_backend,
+            kv_cache_dtype,
+            sliding_window,
+            envs.VLLM_PREFER_NVFP4_DS_MLA_KV,
         ):
             kv_cache_dtype = "nvfp4_ds_mla"
             logger.info_once(

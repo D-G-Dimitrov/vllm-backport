@@ -11,6 +11,9 @@ import pytest
 import torch
 
 from vllm.config import AttentionConfig, VllmConfig
+from vllm.model_executor.layers.attention.mla_attention import (
+    _prefers_nvfp4_ds_mla,
+)
 from vllm.models.deepseek_v32.ampere.sparse_mla import (
     DeepseekV32AmpereMLAAttention,
     DeepseekV32AmpereMLASparseBackend,
@@ -113,6 +116,30 @@ def test_select_dsv32_attn_cls(monkeypatch, capability, expected):
     fall back to the base DSA attention class."""
     monkeypatch.setattr(current_platform, "get_device_capability", lambda: capability)
     assert _select_dsv32_attn_cls(VllmConfig()) is expected
+
+
+def test_prefers_nvfp4_ds_mla_decision():
+    """The VLLM_PREFER_NVFP4_DS_MLA_KV override flips only an fp8_ds_mla,
+    non-sliding-window layer whose backend declares serves_nvfp4_ds_mla;
+    by default the layer keeps fp8_ds_mla."""
+    backend = DeepseekV32AmpereMLASparseBackend
+    assert not _prefers_nvfp4_ds_mla(backend, "fp8_ds_mla", None, False)
+    assert _prefers_nvfp4_ds_mla(backend, "fp8_ds_mla", None, True)
+    assert not _prefers_nvfp4_ds_mla(backend, "fp8_ds_mla", 4096, True)
+    assert not _prefers_nvfp4_ds_mla(backend, "bfloat16", None, True)
+    assert not _prefers_nvfp4_ds_mla(backend, "nvfp4_ds_mla", None, True)
+
+    class NoNvfp4(DeepseekV32AmpereMLASparseBackend):
+        serves_nvfp4_ds_mla = False
+
+    assert not _prefers_nvfp4_ds_mla(NoNvfp4, "fp8_ds_mla", None, True)
+
+
+def test_ampere_backend_validates_nvfp4_ds_mla():
+    """The override's target dtype is servable and validates cleanly."""
+    backend = DeepseekV32AmpereMLASparseBackend
+    assert backend.supports_kv_cache_dtype("nvfp4_ds_mla")
+    assert _validate(backend, kv_cache_dtype="nvfp4_ds_mla") == []
 
 
 @pytest.mark.parametrize(

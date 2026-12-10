@@ -31,6 +31,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 )
 from vllm.models.deepseek_v32.attention import DeepseekV32Attention
 from vllm.models.hy_v4.amd.aiter_mla_sparse import pack_live_indices_
+from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionLayer, MultipleOf
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
@@ -106,6 +107,15 @@ class DeepseekV32AmpereMLASparseImpl(ROCMAiterMLASparseImpl):
         )
         super().__init__(*args, kv_cache_dtype=base_dtype, **kwargs)
         self.kv_cache_dtype = kv_cache_dtype
+        if (
+            kv_cache_dtype == "nvfp4_ds_mla"
+            and not current_platform.has_device_capability((10, 0))
+        ):
+            # The base impl derives this from the "auto" dtype, but a dense-MHA
+            # prefill on a prefix-cache hit would route into the SM100-only
+            # cp_gather_and_upconvert_nvfp4_kv_cache gather and hard-crash on
+            # sub-SM100 parts.
+            self.supports_dense_mha_prefill = False
         if self.dcp_world_size > 1 or self.pcp_world_size > 1:
             raise NotImplementedError(
                 "DeepSeek V3.2 sparse MLA on SM8x does not support context parallelism"

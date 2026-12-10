@@ -335,8 +335,9 @@ def _fused_norm_rope_kernel(
                 )
                 kv_2d = tl.reshape(kv_c.to(tl.float32), (MLA_NUM_TILES, MLA_TILE_DIM))
                 amax = tl.max(tl.abs(kv_2d), axis=1, keep_dims=True)
-                # sf = e4m3(max(amax/6, 2^-9)), round-to-nearest like
-                # cvt_warp_fp16_to_fp4.
+                # sf = e4m3(max(amax * (1/6), 2^-9)): a reciprocal multiply
+                # (not a divide) like cvt_warp_fp16_to_fp4; verified
+                # byte-identical output for bf16/fp16 amax values.
                 sf = tl.maximum(amax * (1.0 / 6.0), 0.001953125)
                 sf8 = _encode_e4m3fn_u8(sf)
                 q = kv_2d * (1.0 / _e4m3fn_to_f32_alu(sf8))

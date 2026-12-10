@@ -4,8 +4,6 @@
 through a paged BF16, fp8_ds_mla, or nvfp4_ds_mla cache, match sink-softmax
 attention over each row's live keys."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -166,20 +164,22 @@ def test_forward_mqa_matches_sink_softmax(query_len, heads, with_sink, kv_cache_
     impl.sinks, impl.scale, impl.kv_lora_rank = sinks, SCALE, RANK
     impl.kv_cache_dtype = kv_cache_dtype
     impl.topk_indices_buffer = logical.clone()
-    metadata = SimpleNamespace(
-        block_size=BLOCK,
+    metadata = DeepseekV32AmpereMLASparseMetadata(
+        num_reqs=num_reqs,
+        max_query_len=query_len,
+        max_seq_len=seq_len,
+        num_actual_tokens=num_tokens,
+        query_start_loc=torch.zeros(num_reqs + 1, dtype=torch.int32, device=DEVICE),
+        slot_mapping=torch.zeros(num_tokens, dtype=torch.int64, device=DEVICE),
         block_table=block_table,
         req_id_per_token=req,
+        block_size=BLOCK,
         topk_start=0,
         paged_kv_indices=torch.zeros(
             num_tokens * TOPK, dtype=torch.int32, device=DEVICE
         ),
         paged_kv_indptr=torch.zeros(num_tokens + 1, dtype=torch.int32, device=DEVICE),
     )
-    assert DeepseekV32AmpereMLASparseMetadata.__dataclass_fields__.keys() >= {
-        "paged_kv_indices",
-        "paged_kv_indptr",
-    }
 
     out, _ = impl.forward_mqa(q, cache, metadata, None)  # type: ignore[arg-type]
 

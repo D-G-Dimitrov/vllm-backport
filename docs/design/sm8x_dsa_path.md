@@ -1,6 +1,6 @@
 # SM8x DSA path for ERNIE 5.5 flash — Jetson Orin cluster
 
-Status: approved 2026-12-08 (base pinned; plan in docs/superpowers/plans/2026-12-08-ernie-sm8x-dsa.md)
+Status: approved 2026-12-08 (base pinned; plan in docs/superpowers/plans/2026-12-08-ernie-sm8x-dsa.md — local-only, untracked in this repo)
 Scope: `vllm-backport` (fork, tag **v0.14.4**) + `vLLM-ERNIE` (plugin)
 
 ## 0. Base & environment decision (2026-12-08)
@@ -73,7 +73,7 @@ New module, mirroring `hy_v4/ampere/` + `deepseek_v4/ampere/`:
 
 ```text
 vllm/models/deepseek_v32/ampere/
-  __init__.py          # exports DeepseekV32AmpereMLASparseBackend/Impl/Metadata
+  __init__.py          # SPDX-only; consumers import from ...ampere.sparse_mla
   sparse_mla.py         # the backend + impl + metadata builder
 ```
 
@@ -110,7 +110,10 @@ vllm/models/deepseek_v32/ampere/
     backend shares the KV group and requires 64-token pages),
     - `get_supported_head_sizes() -> [512, 576]` (V3.2-class dims),
     - `get_builder_cls/impl_cls/metadata_cls` — the ampere classes,
-    - `supported_kv_cache_dtypes = ["auto", "bfloat16", "fp8_ds_mla"]` (and `"fp8"`/`"fp8_e4m3"`
+    - `supported_kv_cache_dtypes = ["auto", "bfloat16", "fp8_ds_mla", "nvfp4_ds_mla"]`
+    (`nvfp4_ds_mla` is opt-in: `VLLM_PREFER_NVFP4_DS_MLA_KV=1` makes MLAAttention
+    serve 352-byte nvfp4_ds_mla records on backends declaring
+    `serves_nvfp4_ds_mla`; the engine-wide dtype stays fp8_ds_mla) (and `"fp8"`/`"fp8_e4m3"`
     as the base class already funnels into fp8_ds_mla-style reads? — for the
     plugin we only need auto+bf16+fp8_ds_mla; keep parity with hy_v4),
     - `supports_pcp() == False`, `supports_dcp() == False`,
@@ -119,8 +122,8 @@ vllm/models/deepseek_v32/ampere/
     off the name.
 - **Glue**: `vllm/models/deepseek_v32/nvidia/model.py` gains
   `_select_dsv32_attn_cls(vllm_config)` mirroring DSV4's `_select_dsv4_attn_cls`:
-    - `capability.major == 8`: reject explicit `--attention-backend` anything
-    but `None` or the new backend name with a clear error; return the ampere
+    - `capability.major == 8`: reject any explicit `--attention-backend`
+    (all non-`None` backends) with a clear error; return the ampere
     class (a `DeepseekV32Attention` subclass with `backend_cls = …Ampere…`).
     - else: keep the current `attn_backend=None` path (auto-selection, FlashMLA
     on SM90+).
@@ -211,13 +214,13 @@ backend exists beside it and is only selected on SM8x by glue.
 | --- | --- | --- |
 | HCA layers (37) | `DeepseekV4AmpereMLAAttention` (fork) via plugin mixin | Shared multi-stream projections; bf16/auto + fp8_ds_mla. |
 | DSA layers (6) | new `DeepseekV32AmpereMLASparseBackend` (fork) — ROCm Triton sparse MLA, sinks | bf16/auto + fp8_ds_mla (`rocm_sparse_attn_fp8_ds_mla`). |
-| KV cache | `fp8_ds_mla` (656-byte records) for both HCA + DSA; `auto`/bf16 fallback | 256-token blocks; 64-token DSA pages packed via `_dsa_page_spec` (`block_stride_alignment = lcm(512, hca_row, dsa_row)`). |
+| KV cache | `fp8_ds_mla` (656-byte records) for both HCA + DSA; `auto`/bf16 fallback | 256-token blocks; 64-token DSA pages packed via `_dsa_page_spec` (`block_stride_alignment = lcm(512, hca_row, dsa_row)`). Opt-in `VLLM_PREFER_NVFP4_DS_MLA_KV=1`: DSA layers serve 352-byte `nvfp4_ds_mla` records on backends declaring `serves_nvfp4_ds_mla`; engine-wide dtype stays fp8_ds_mla. |
 | Indexer | fixed: FP8 indexer cache, Triton MQA logits (`fp8_mqa_logits_triton`), `per_row` top-k | No DeepGEMM; no `get_paged_mqa_logits_metadata` (not DeepGEMM); DeepGEMM helper calls are gated on `has_deep_gemm()` (builder) / `dsa_indexer_uses_fp4()` (constructor). |
 | `indexer_kv_dtype` | `fp8` only | `mxfp4` rejected (raises). |
 | FlashIndexer | rejected with clear error | SM90+/DeepGEMM feature. |
 | HALOps fused top-k | off by default, absent | Env-var off; no `halops` import. |
 | o_proj / VHA+RoPE fuses | `GatedDeepGemmLinear.wrap` → None (no DeepGEMM) → plain `wo_b`; `_fuse_vha_quant` requires FP8 wo_a → False → shared Triton path | bf16/auto caches: plain `torch.bmm` + `rope_quant` Triton kernels. FP8 wo_a + Triton fuse: only if the Triton path is wired for it (out of scope — keep bf16 o_proj path). |
-| MoE / mHC | unchanged | Standard vLLM machinery; `maybe_execute_in_parallel` works on SM8x. |
+| MoE / mHC | mostly unchanged; mHC fused-kernel SM8x disable included | Standard vLLM machinery; `maybe_execute_in_parallel` works on SM8x. This branch also disables the mHC fused post+pre SM8x tilelang kernel on all sub-SM90 CUDA parts (SM87 IMA/launch-timeout). |
 | DSpark | unchanged | Draft reuses `Ernie5_5DecoderLayer` → same class selection. |
 | ECHO / MTP | unchanged | Same layer selection path. |
 
@@ -255,6 +258,14 @@ backend exists beside it and is only selected on SM8x by glue.
    cluster — load + a 128K generation — then on `ernie-x4.sh`-equivalent with
    FP4/FP8 weights.
 4. Baseline vs SM90+: same requests, decode/TPOT/prefill parity check.
+
+Manual on-hardware runs (not in CPU/GPU CI lanes):
+
+- SM8x kernel parity (test_ampere_sparse_mla.py, SM8x-gated; skips off CUDA
+  or off SM8x):
+  `pytest tests/models/deepseek_v32/test_ampere_sparse_mla.py -v` on an SM8x
+  device (e.g. Jetson Orin). CPU contract tests
+  (`test_deepseek_v32_ampere.py`) run in the CPU lane instead.
 
 ## 8. Risks / open questions
 

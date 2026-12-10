@@ -220,7 +220,7 @@ backend exists beside it and is only selected on SM8x by glue.
 | FlashIndexer | rejected with clear error | SM90+/DeepGEMM feature. |
 | HALOps fused top-k | off by default, absent | Env-var off; no `halops` import. |
 | o_proj / VHA+RoPE fuses | `GatedDeepGemmLinear.wrap` → None (no DeepGEMM) → plain `wo_b`; `_fuse_vha_quant` requires FP8 wo_a → False → shared Triton path | bf16/auto caches: plain `torch.bmm` + `rope_quant` Triton kernels. FP8 wo_a + Triton fuse: only if the Triton path is wired for it (out of scope — keep bf16 o_proj path). |
-| MoE / mHC | mostly unchanged; mHC fused-kernel SM8x disable included | Standard vLLM machinery; `maybe_execute_in_parallel` works on SM8x. This branch also disables the mHC fused post+pre SM8x tilelang kernel on all sub-SM90 CUDA parts (SM87 IMA/launch-timeout). |
+| MoE / mHC | mostly unchanged | Standard vLLM machinery; `maybe_execute_in_parallel` works on SM8x. The mHC fused post+pre SM8x tilelang kernel disable (all sub-SM90 CUDA parts; SM87 IMA/launch-timeout) was split out to a separate branch/PR — this branch keeps the fused path enabled, so it must not be deployed on SM87 before that PR lands. |
 | DSpark | unchanged | Draft reuses `Ernie5_5DecoderLayer` → same class selection. |
 | ECHO / MTP | unchanged | Same layer selection path. |
 

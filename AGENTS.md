@@ -163,3 +163,17 @@ vulnerability process.
 - **Rust frontend (`rust/`)**: [`rust/AGENTS.md`](rust/AGENTS.md)
   — Crate ownership, design principles, Python parity, and testing conventions.
 - **C++/CUDA kernels (`csrc/`)**: [`csrc/AGENTS.md`](csrc/AGENTS.md)
+
+## Agent skills
+
+### Issue tracker
+
+Local markdown files under `.scratch/` (git-ignored; public repo, no issues on GitHub). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical roles, label strings equal to role names. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: `GLOSSARY.md` + `docs/adr/` at repo root. See `docs/agents/domain.md`.

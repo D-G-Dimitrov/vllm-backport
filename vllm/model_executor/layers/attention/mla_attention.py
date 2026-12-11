@@ -406,8 +406,9 @@ def _prefers_nvfp4_ds_mla(
     """Whether VLLM_PREFER_NVFP4_DS_MLA_KV flips this layer to nvfp4_ds_mla.
 
     Opt-in per-layer serving: backends that declare ``serves_nvfp4_ds_mla``
-    halve the HCA record (656 -> 352 bytes) while the engine-wide dtype stays
-    fp8_ds_mla, so draft/SWA/indexer layers keep the proven format.
+    (today only the SM8x DSA sparse route) halve the record (656 -> 352
+    bytes) while the engine-wide dtype stays fp8_ds_mla, so HCA/draft/SWA/
+    indexer layers keep the proven format.
     """
     return (
         prefer_nvfp4
